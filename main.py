@@ -1,15 +1,14 @@
 import os
+import gc
 from math import gcd
-from operator import add
-from itertools import repeat
+from operator import add, sub
+from itertools import repeat, accumulate, pairwise
+from bisect import bisect_left, bisect_right
+
+gc.disable()
 
 
 def sums(vals):
-    if len(vals) >= 12:
-        h = len(vals) // 2
-        a = sums(vals[:h])
-        b = sums(vals[h:])
-        return [x + y for x in a for y in b]
     s = [0]
     for x in vals:
         s += [y + x for y in s]
@@ -45,16 +44,64 @@ def anchored(p, rest):
 def folded(a, t, span):
     # Equal-partition form: append d = span - 2t, then a signed assignment
     # summing to zero exists iff the two halves have anchored signed sums
-    # with equal absolute value (one anchor sign fixed per half).
+    # with equal absolute value (one anchor sign fixed per half). The
+    # stored half takes the smallest weights so its span is small; probe
+    # blocks whose values all lie outside that span are clipped away
+    # with bisects on the sorted probe base. When t is far from span/2
+    # the clipping is strong enough that a smaller stored half wins.
     d = span - 2 * t
     vals = sorted(a + [d], reverse=True) if d else sorted(a, reverse=True)
-    m1 = len(vals) // 2
-    p, q = vals[0], vals[1]
-    left = set(map(abs, anchored(p, vals[2:m1 + 1])))
-    g2 = vals[m1 + 1:]
-    base = [v - sum(g2[7:]) for v in anchored(q, g2[:7])]
-    for y in sums(g2[7:]):
-        if not left.isdisjoint(map(abs, map(add, base, repeat(y + y)))):
+    m = len(vals)
+    left_n = m // 2 - 1
+    if t * 4 <= span:
+        left_n -= 1
+        if t * 8 <= span:
+            left_n -= 1
+    if left_n < 1:
+        left_n = 1
+    left_items = vals[m - left_n:]
+    right_items = vals[:m - left_n]
+    p = left_items[0]
+    q = right_items[0]
+    span_left = sum(left_items)
+    min_left = 2 * p - span_left
+    left = set(map(abs, anchored(p, left_items[1:])))
+    free = right_items[1:]
+    k = 8 if len(free) > 8 else len(free)
+    base = sorted(anchored(q, free[len(free) - k:]))
+    down = [0] + [x - y for x, y in pairwise(base)]
+    up = [0] + [y - x for x, y in pairwise(base)]
+    tail = free[:len(free) - k]
+    tail_sum = sum(tail)
+    isdisjoint = left.isdisjoint
+    if min_left <= 0:
+        for y in sums(tail):
+            delta = y + y - tail_sum
+            i = bisect_left(base, -span_left - delta)
+            j = bisect_right(base, span_left - delta)
+            if i >= j:
+                continue
+            z = bisect_left(base, -delta, i, j)
+            if i < z:
+                seq = down[i:z]
+                seq[0] = -delta - base[i]
+                if not isdisjoint(accumulate(seq)):
+                    return True
+            if z < j:
+                seq = up[z:j]
+                seq[0] = base[z] + delta
+                if not isdisjoint(accumulate(seq)):
+                    return True
+        return False
+    for y in sums(tail):
+        delta = y + y - tail_sum
+        i = bisect_left(base, -span_left - delta)
+        j = bisect_right(base, -min_left - delta)
+        if i < j and not isdisjoint(map(sub, repeat(-delta), base[i:j])):
+            return True
+        i = bisect_left(base, min_left - delta)
+        j = bisect_right(base, span_left - delta)
+        if i < j and not isdisjoint(map(add, base[i:j], repeat(delta))):
             return True
     return False
 
@@ -95,7 +142,7 @@ def solve(vals, t):
         span = sum(a)
         if t > span - t:
             t = span - t
-    if t <= 350 << (n // 2) or (n > 30 and t <= 1 << 25):
+    if t <= 24 << (n // 2) or (n > 30 and t <= 1 << 25):
         a.sort()
         reach = 0
         i = 0
