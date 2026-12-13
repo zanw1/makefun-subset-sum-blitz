@@ -16,11 +16,11 @@ def sums(vals):
 
 
 def pieces(vals):
+    if len(set(vals)) == len(vals):
+        return vals
     counts = {}
     for x in vals:
         counts[x] = counts.get(x, 0) + 1
-    if len(counts) == len(vals):
-        return vals
     out = []
     for x, c in counts.items():
         k = 1
@@ -41,21 +41,39 @@ def anchored(p, rest):
     return r
 
 
+def left_keys(items):
+    # Folded keys |signed sums| with items[0] anchored positive, built
+    # from the binary-counter carry differences: the step list doubles
+    # by C-level list copying and only one entry per weight is new, so
+    # accumulate+abs+set does all per-key work in C.
+    total = sum(items)
+    steps = [2 * items[0] - total]
+    prev = 0
+    for w in items[1:]:
+        n = len(steps)
+        steps += steps
+        steps[n] = 2 * (w - prev)
+        prev += w
+    return set(map(abs, accumulate(steps)))
+
+
 def folded(a, t, span):
-    # Equal-partition form: append d = span - 2t, then a signed assignment
-    # summing to zero exists iff the two halves have anchored signed sums
-    # with equal absolute value (one anchor sign fixed per half). The
-    # stored half takes the smallest weights so its span is small; probe
-    # blocks whose values all lie outside that span are clipped away
-    # with bisects on the sorted probe base. When t is far from span/2
-    # the clipping is strong enough that a smaller stored half wins.
+    # Append d = span - 2t; a signed assignment summing to zero exists
+    # iff the two halves have anchored signed sums of equal absolute
+    # value. The stored half takes the smallest weights (smaller span,
+    # stronger clipping); the probe base is the sorted anchored sums
+    # of the smallest free weights, tail subsets give block offsets.
+    # Only tail offsets that can reach the stored span are generated
+    # (truncated doubling), sorted so live blocks come first. The
+    # base is symmetric about the anchor q, so the negative arm of a
+    # block reuses the same ascending difference tuple reflected.
     d = span - 2 * t
     vals = sorted(a + [d], reverse=True) if d else sorted(a, reverse=True)
     m = len(vals)
     left_n = m // 2 - 1
-    if t * 4 <= span:
+    if t * 3 <= span:
         left_n -= 1
-        if t * 8 <= span:
+        if t * 6 <= span:
             left_n -= 1
     if left_n < 1:
         left_n = 1
@@ -65,36 +83,63 @@ def folded(a, t, span):
     q = right_items[0]
     span_left = sum(left_items)
     min_left = 2 * p - span_left
-    left = set(map(abs, anchored(p, left_items[1:])))
+    left = left_keys(left_items)
     free = right_items[1:]
-    k = 8 if len(free) > 8 else len(free)
+    k = 9 if m >= 31 else 7 if m <= 26 else 8
+    if len(free) < k:
+        k = len(free)
     base = sorted(anchored(q, free[len(free) - k:]))
-    down = [0] + [x - y for x, y in pairwise(base)]
-    up = [0] + [y - x for x, y in pairwise(base)]
     tail = free[:len(free) - k]
     tail_sum = sum(tail)
     isdisjoint = left.isdisjoint
+    dlo = -span_left - base[-1]
+    dhi = span_left - base[0]
+    lo = -((-dlo - tail_sum) // 2)
+    if lo < 0:
+        lo = 0
+    hi = (dhi + tail_sum) // 2
+    if hi > tail_sum:
+        hi = tail_sum
+    if lo > hi:
+        return False
+    zs = [0]
+    for w in tail:
+        cap = hi - w
+        if cap >= 0:
+            zs += [z + w for z in zs if z <= cap]
+    if m >= 28 and t * 3 > span:
+        # Probe set of a block depends only on |q + delta| (base is
+        # symmetric about q); ordering blocks by that center puts the
+        # densest overlap first on central instances.
+        reach = span_left + base[-1] - q
+        deltas = [c - q for c in sorted(
+            abs(q + 2 * z - tail_sum) for z in zs
+            if z >= lo and abs(q + 2 * z - tail_sum) <= reach)]
+    else:
+        deltas = sorted(2 * z - tail_sum for z in zs if z >= lo)
+    if len(set(vals)) < m:
+        deltas = list(dict.fromkeys(deltas))
     if min_left <= 0:
-        for y in sums(tail):
-            delta = y + y - tail_sum
-            i = bisect_left(base, -span_left - delta)
-            j = bisect_right(base, span_left - delta)
-            if i >= j:
-                continue
-            z = bisect_left(base, -delta, i, j)
-            if i < z:
-                seq = down[i:z]
-                seq[0] = -delta - base[i]
-                if not isdisjoint(accumulate(seq)):
-                    return True
-            if z < j:
-                seq = up[z:j]
-                seq[0] = base[z] + delta
-                if not isdisjoint(accumulate(seq)):
+        nbase = len(base)
+        top = base[-1]
+        diffs = tuple(y - x for x, y in pairwise(base))
+        for delta in deltas:
+            i = bisect_left(base, -delta)
+            hi2 = span_left - delta
+            j = nbase if hi2 >= top else bisect_right(base, hi2, i)
+            if i < j and not isdisjoint(
+                    accumulate(diffs[i:j - 1], initial=base[i] + delta)):
+                return True
+            if i:
+                r = nbase - i
+                hi2 = span_left + 2 * q + delta
+                j = nbase if hi2 >= top else bisect_right(base, hi2, r)
+                if r < j and not isdisjoint(
+                        accumulate(diffs[r:j - 1],
+                                   initial=base[r] - 2 * q - delta)):
                     return True
         return False
-    for y in sums(tail):
-        delta = y + y - tail_sum
+    for delta in deltas:
         i = bisect_left(base, -span_left - delta)
         j = bisect_right(base, -min_left - delta)
         if i < j and not isdisjoint(map(sub, repeat(-delta), base[i:j])):
@@ -109,9 +154,9 @@ def folded(a, t, span):
 def solve(vals, t):
     if t == 0:
         return True
-    lo = sum([x for x in vals if x < 0])
     a = [abs(x) for x in vals if x]
     span = sum(a)
+    lo = (sum(vals) - span) // 2
     t -= lo
     if t < 0 or t > span:
         return False
@@ -142,7 +187,8 @@ def solve(vals, t):
         span = sum(a)
         if t > span - t:
             t = span - t
-    if t <= 24 << (n // 2) or (n > 30 and t <= 1 << 25):
+    thr = 128 if n <= 20 else 64 if n <= 26 else 48
+    if t <= thr << (n // 2) or (n > 30 and t <= 1 << 25):
         a.sort()
         reach = 0
         i = 0
