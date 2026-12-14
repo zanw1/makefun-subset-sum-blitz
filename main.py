@@ -89,29 +89,31 @@ def folded(a, t, span):
             tail.remove(odd[-1])
             core.append(odd[-1])
     cs, ts = sum(core), sum(tail)
-    lo = max(0, (ts - sl - q - cs + 1) // 2)
-    hi = min(ts, (sl - q + cs + ts) // 2)
-    if lo > hi:
+    # Direct centered tail coordinates y = q - ts + 2z for tail
+    # subset sums z; a probe can only match when |y| <= sl + cs.
+    # Generation clips y above the reach (steps are nonnegative);
+    # the lower clip is applied once at the end.
+    reach = sl + cs
+    base = q - ts
+    if base > reach:
         return False
-    zs, pref = [0], 0
+    ys, pref = [base], 0
     for w in tail:
         pref += w
-        if pref <= hi:
-            zs += [z + w for z in zs]
-        elif w <= hi:
-            cap = hi - w
-            zs += [z + w for z in zs if z <= cap]
+        step = 2 * w
+        if base + 2 * pref <= reach:
+            ys += [y + step for y in ys]
+        else:
+            cap = reach - step
+            ys += [y + step for y in ys if y <= cap]
+    if base < -reach:
+        ys = [y for y in ys if y >= -reach]
     if m >= 28 and t * 3 > span:
-        reach = sl + cs
-        centers = [c for z in zs
-                   if z >= lo and (c := abs(q + 2 * z - ts)) <= reach]
-        centers.sort()
-        deltas = [c - q for c in centers]
+        ys.sort(key=abs)
     else:
-        deltas = [2 * z - ts for z in zs if z >= lo]
-        deltas.sort()
+        ys.sort()
     if len(set(tail)) < len(tail):
-        deltas = list(dict.fromkeys(deltas))
+        ys = list(dict.fromkeys(ys))
     pivot = 0
     if g2 and cs & 1:
         pivot = next(w for w in core if w & 1)
@@ -134,9 +136,8 @@ def folded(a, t, span):
             tb = sums
     df = list(map(sub, tb, [0] + tb)) + [0]
     disj = left.isdisjoint
-    cx = cs - q
-    for delta in deltas:
-        x = (cx - delta) // 2 if g2 else cx - delta
+    for y in ys:
+        x = (cs - y) // 2 if g2 else cs - y
         if pivot and (x + radius) & 1:
             x = cs - x
         i = bisect_left(tb, x - radius)
@@ -155,9 +156,14 @@ def folded(a, t, span):
     return False
 
 def solve(vals, t):
+    if t == 0 or t in vals:
+        return True
+    total = sum(vals)
+    if t == total or total - t in vals:
+        return True
     a = list(filter(None, map(abs, vals)))
     span = sum(a)
-    t = (span - abs(2 * t - sum(vals))) // 2
+    t = (span - abs(2 * t - total)) // 2
     if t <= 0:
         return t == 0
     while a and max(a) > t:
@@ -180,8 +186,7 @@ def solve(vals, t):
     n = len(a)
     if n >= 18:
         a = pieces(a)
-        n, span = len(a), sum(a)
-        t = min(t, span - t)
+        n = len(a)
     thr = 128 if n <= 20 else 64 if n <= 26 else 48
     if t <= thr << (n // 2) or (n > 30 and t <= 1 << 25):
         a.sort()
@@ -210,7 +215,9 @@ def main():
         n = nums[i]
         out.append("YES" if solve(nums[i + 2:i + 2 + n], nums[i + 1]) else "NO")
         i += 2 + n
-    open(outdir + "/" + name[:-3] + ".out", "w").write("\n".join(out) + "\n")
+    with open(outdir + "/" + name[:-3] + ".out", "w") as f:
+        f.write("\n".join(out) + "\n")
 
 if __name__ == "__main__":
     main()
+    os._exit(0)
