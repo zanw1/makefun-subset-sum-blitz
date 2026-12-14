@@ -2,7 +2,7 @@ import os, gc
 from math import gcd, sumprod
 from operator import sub
 from itertools import accumulate
-from bisect import bisect_left, bisect_right
+from _bisect import bisect_left, bisect_right
 gc.disable()
 
 def pieces(vals):
@@ -21,19 +21,82 @@ def pieces(vals):
         out.append(c * x)
     return out
 
-def folded(a, t, span):
-    # Folded MITM, centered probe kernel. m>=27 may use an all-even
-    # left half (g2) via a clip-mass gate: left keys halve and a
-    # single parity table of core subset sums can match (odd core
-    # sum via pivot canonical form, even core sum because the tail
-    # is then all even and the query parity is constant).
+def carry(weights, base, factor):
+    steps, prev = [base], 0
+    for w in weights:
+        n = len(steps)
+        steps += steps
+        steps[n] = factor * (prev - w)
+        prev += w
+    return steps
+
+def compact_q(q0):
+    if 1 << 29 <= q0 < 1 << 30:
+        return q0
+    if q0 < 1 << 30:
+        return 0
+    for f in range((q0 >> 30) + 1, (q0 >> 29) + 1):
+        if not q0 % f:
+            return q0 // f
+    return 0
+
+def scan(values, ys, C, per, consume, g2=False, pivot=0, radius=0, verify=None):
+    # per=0: sorted window scan. per>0: residues mod per, folded
+    # distances in [0, per//2]; consume() False is a hit, a failed
+    # verify (projection alias) resumes, budget spent returns 2.
+    if per:
+        half = per // 2
+        B = sorted([v % per for v in values])
+        n = len(B)
+        df = list(map(sub, B, [0] + B))
+        df[0] += per - B[-1]
+        df = df * 2 + [0]
+        B += [v + per for v in B]
+    else:
+        B = sorted(values)
+        df = list(map(sub, B, [0] + B)) + [0]
+    bl, br, acc = bisect_left, bisect_right, accumulate
+    aliases = 0
+    for y in ys:
+        raw = (C - y) // 2 if g2 else C - y
+        if pivot and (raw + radius) & 1:
+            raw = C - raw
+        if per:
+            a = (raw - half) % per
+            x = a + half
+            i = bl(B, a, 0, n)
+            j = i + n
+            mid = bl(B, x, i, j)
+        else:
+            x = raw
+            i = bl(B, x - radius)
+            mid = bl(B, x, i)
+            j = br(B, x + radius, mid)
+        hit = False
+        if mid < j:
+            run = df[mid:j]
+            run[0] = B[mid] - x
+            hit = consume(acc(run)) is False
+        if not hit and i < mid:
+            run = df[mid:i:-1]
+            run[0] = x - B[mid - 1]
+            hit = consume(acc(run)) is False
+        if hit:
+            if verify is None or verify(raw):
+                return True
+            aliases += 1
+            if aliases > 16:
+                return 2
+    return False
+
+def folded(a, t, span, circle=True):
     d = span - 2 * t
     vals = a + [d] if d else a[:]
     vals.sort(reverse=True)
     m = len(vals)
     ln = max(1, m // 2 - 1 - (t * 3 <= span) - (t * 6 <= span))
     li, ri = vals[m - ln:], vals[:m - ln]
-    g2 = False
+    sl, ssri, g2 = sum(li), -1, False
     if m >= 27:
         evens = [v for v in vals if not v & 1]
         cl = evens[len(evens) - ln:] if len(evens) >= ln else []
@@ -44,57 +107,102 @@ def folded(a, t, span):
                 cr = vals[:]
                 for v in cl:
                     cr.remove(v)
-                s0, s2 = sum(li), sum(cl)
-                u0, u2 = s0 * s0, s2 * s2
-                if u2 * (u0 + 1.57 * (sumprod(ri, ri) + ri[0] ** 2)) < \
-                        4 * u0 * (u2 + 1.57 * (sumprod(cr, cr) + cr[0] ** 2)):
-                    g2, li, ri = True, cl, cr
-    q, sl = ri[0], sum(li)
-    # Blocked left set: smallest r weights form a signed-sum
-    # template; each anchored high-block sum p either certifies
-    # p >= sum(low) (all block values nonnegative, skip abs) or
-    # falls back to map(abs, ...).
+                scl = sum(cl)
+                u0, u2 = sl * sl, scl * scl
+                ssri, sscr = sumprod(ri, ri), sumprod(cr, cr)
+                if u2 * (u0 + 1.57 * (ssri + ri[0] ** 2)) < \
+                        4 * u0 * (u2 + 1.57 * (sscr + cr[0] ** 2)):
+                    g2, li, ri, sl, ssri = True, cl, cr, scl, sscr
     div = 2 if g2 else 1
-    factor = 3 - div
-    r = min(6, ln - 1)
-    low, high = li[ln - r:], li[:ln - r]
-    zsteps = [sum(low) // div]
-    prev = 0
-    for w in low:
-        n = len(zsteps)
-        zsteps += zsteps
-        zsteps[n] = factor * (prev - w)
-        prev += w
-    steps = [sum(high) // div]
-    prev = 0
-    for w in high[1:]:
-        n = len(steps)
-        steps += steps
-        steps[n] = factor * (prev - w)
-        prev += w
-    left = set()
-    blow = sum(low) // div
-    for p in map(abs, accumulate(steps)):
-        zsteps[0] = p + blow
-        if p >= blow:
-            left.update(accumulate(zsteps))
-        else:
-            left.update(map(abs, accumulate(zsteps)))
+    # Unified omitted-weight pool: circular removes the largest
+    # eligible right weight W0 into the pool, extract uses the
+    # left pool directly; either way one pool weight is omitted
+    # as W and projected modulo a compact divisor Q of W/div.
+    # Pool weights are tried smallest first (narrower trial
+    # division), W0 last as the wide-period fallback.
+    W, Q, Wsort = 0, 0, 0
+    if circle and m >= 27:
+        B = (1 << (m - ln - 2)) // div
+        c = 3229 if B <= 4096 else 1610 if B <= 8192 else 1413
+        if ssri < 0:
+            ssri = sumprod(ri, ri)
+        gate = c * (ssri + ri[0] ** 2)
+        lhs = 1600 * sl * sl
+        W0 = 0
+        if m >= 28 and t * 3 > span and lhs > gate:
+            j = next((i for i, w in enumerate(ri) if not w % div), -1)
+            if j >= 0 and ri[j] >= 1 << (m + 4):
+                W0 = ri[j]
+                ri = ri[:j] + ri[j + 1:]
+        if W0:
+            Wsort = W0
+            pool = [w for w in reversed(li) if not w % div] + [W0]
+            for w in pool:
+                Q = compact_q(w // div)
+                if Q:
+                    W = w
+                    break
+            if not W:
+                W = W0
+            elif W != W0:
+                li.remove(W)
+                li.append(W0)
+                li.sort(reverse=True)
+                sl += W0 - W
+        elif lhs * 10 > gate * 3:
+            for w in reversed(li):
+                if not w % div:
+                    Q = compact_q(w // div)
+                    if Q:
+                        li.remove(w)
+                        sl -= w
+                        ln -= 1
+                        W = Wsort = w
+                        break
+    q, factor = ri[0], 3 - div
     free = ri[1:]
-    k = min(9 if m >= 31 else 7 if m <= 26 else 8, len(free))
+    k = min((9 if m >= 31 else 7 if m <= 26 else 8) - bool(W), len(free))
     core, tail = free[len(free) - k:], free[:len(free) - k]
-    if g2 and not sum(core) & 1:
+    cs = sum(core)
+    if g2 and not cs & 1:
         odd = [w for w in tail if w & 1]
         if odd:
             tail.remove(odd[-1])
             core.append(odd[-1])
-    cs, ts = sum(core), sum(tail)
-    # Direct centered tail coordinates y = q - ts + 2z for tail
-    # subset sums z; a probe can only match when |y| <= sl + cs.
-    # Generation clips y above the reach (steps are nonnegative);
-    # the lower clip is applied once at the end.
-    reach = sl + cs
-    base = q - ts
+            cs += odd[-1]
+    if W and m - 2 * ln - 1 - g2 >= 3:
+        cand = [w for w in core if not w % div]
+        if cand:
+            w = cand[0]
+            core.remove(w)
+            li.append(w)
+            li.sort(reverse=True)
+            sl += w
+            cs -= w
+            ln += 1
+    r = min(7 if W else 6, ln - 1)
+    low, high = li[ln - r:], li[:ln - r]
+    blow = sum(low) // div
+    zsteps = carry(low, blow, factor)
+    steps = carry(high[1:], sum(high) // div, factor)
+    left = set()
+    if W:
+        Q0 = W // div
+        Q = Q or Q0
+        # Odd Q: left distances and probe displacements share a
+        # parity, so period Q keeps the 2Q projection exact.
+        per = Q if Q & 1 else 2 * Q
+        H = list(accumulate(steps))
+        Z = list(accumulate(zsteps))
+        scan(Z, H, 0, per, left.update)
+    else:
+        upd = left.update
+        for p in map(abs, accumulate(steps)):
+            zsteps[0] = p + blow
+            upd(accumulate(zsteps) if p >= blow
+                else map(abs, accumulate(zsteps)))
+    ts = sum(tail)
+    reach, base = sl + cs + W, q - ts
     if base > reach:
         return False
     ys, pref = [base], 0
@@ -108,7 +216,10 @@ def folded(a, t, span):
             ys += [y + step for y in ys if y <= cap]
     if base < -reach:
         ys = [y for y in ys if y >= -reach]
-    if m >= 28 and t * 3 > span:
+    if Wsort and 2 * Wsort * Wsort > \
+            sumprod(li, li) + sumprod(core, core) + W * W:
+        ys.sort(key=lambda y: abs(abs(y) - Wsort))
+    elif m >= 28 and t * 3 > span:
         ys.sort(key=abs)
     else:
         ys.sort()
@@ -126,34 +237,27 @@ def folded(a, t, span):
         sums += [s + w for s in sums]
     radius = sl // div
     if pivot:
-        tb = sorted(s + pivot if s & 1 else s for s in sums)
+        tb = [s + pivot if s & 1 else s for s in sums]
+    elif g2:
+        p = ((cs + W - q + ts) // 2 + radius) & 1
+        tb = [s for s in sums if s & 1 == p]
     else:
-        sums.sort()
-        if g2:
-            p = ((cs - q + ts) // 2 + radius) & 1
-            tb = [s for s in sums if s & 1 == p]
-        else:
-            tb = sums
-    df = list(map(sub, tb, [0] + tb)) + [0]
-    disj = left.isdisjoint
-    for y in ys:
-        x = (cs - y) // 2 if g2 else cs - y
-        if pivot and (x + radius) & 1:
-            x = cs - x
-        i = bisect_left(tb, x - radius)
-        mid = bisect_left(tb, x, i)
-        j = bisect_right(tb, x + radius, mid)
-        if mid < j:
-            run = df[mid:j]
-            run[0] = tb[mid] - x
-            if not disj(accumulate(run)):
-                return True
-        if i < mid:
-            run = df[mid:i:-1]
-            run[0] = x - tb[mid - 1]
-            if not disj(accumulate(run)):
-                return True
-    return False
+        tb = sums
+    if W:
+        Zset, half, P0 = set(Z), per // 2, 2 * Q0
+        def verify(raw):
+            for b in tb:
+                D = b - raw
+                if abs((D + half) % per - half) in left:
+                    for u in (D, -D, D + P0, -D - P0):
+                        if abs(u) <= radius and \
+                                any(u - h in Zset for h in H):
+                            return True
+            return False
+        res = scan(tb, ys, cs + W, per, left.isdisjoint,
+                   g2, pivot, radius, verify)
+        return folded(a, t, span, False) if res == 2 else res
+    return scan(tb, ys, cs, 0, left.isdisjoint, g2, pivot, radius)
 
 def solve(vals, t):
     if t == 0 or t in vals:
@@ -196,8 +300,7 @@ def solve(vals, t):
             if reach >= t:
                 return True
             i += 1
-        bits = (1 << (reach + 1)) - 1
-        mask = (1 << (t + 1)) - 1
+        bits, mask = (1 << (reach + 1)) - 1, (1 << (t + 1)) - 1
         for w in a[i:]:
             bits |= (bits << w) & mask
             if bits.bit_length() > t:
