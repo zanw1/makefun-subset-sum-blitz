@@ -1,19 +1,9 @@
-import os
-import gc
-from math import gcd
-from operator import add, sub
-from itertools import repeat, accumulate, pairwise
+import os, gc
+from math import gcd, sumprod
+from operator import sub
+from itertools import accumulate
 from bisect import bisect_left, bisect_right
-
 gc.disable()
-
-
-def sums(vals):
-    s = [0]
-    for x in vals:
-        s += [y + x for y in s]
-    return s
-
 
 def pieces(vals):
     if len(set(vals)) == len(vals):
@@ -24,144 +14,152 @@ def pieces(vals):
     out = []
     for x, c in counts.items():
         k = 1
-        while c:
-            if k > c:
-                k = c
+        while c > k:
             out.append(k * x)
             c -= k
             k += k
+        out.append(c * x)
     return out
 
-
-def anchored(p, rest):
-    r = [p - sum(rest)]
-    for x in rest:
-        x += x
-        r += [v + x for v in r]
-    return r
-
-
-def left_keys(items):
-    # Folded keys |signed sums| with items[0] anchored positive, built
-    # from the binary-counter carry differences: the step list doubles
-    # by C-level list copying and only one entry per weight is new, so
-    # accumulate+abs+set does all per-key work in C.
-    total = sum(items)
-    steps = [2 * items[0] - total]
+def folded(a, t, span):
+    # Folded MITM, centered probe kernel. m>=27 may use an all-even
+    # left half (g2) via a clip-mass gate: left keys halve and a
+    # single parity table of core subset sums can match (odd core
+    # sum via pivot canonical form, even core sum because the tail
+    # is then all even and the query parity is constant).
+    d = span - 2 * t
+    vals = a + [d] if d else a[:]
+    vals.sort(reverse=True)
+    m = len(vals)
+    ln = max(1, m // 2 - 1 - (t * 3 <= span) - (t * 6 <= span))
+    li, ri = vals[m - ln:], vals[:m - ln]
+    g2 = False
+    if m >= 27:
+        evens = [v for v in vals if not v & 1]
+        cl = evens[len(evens) - ln:] if len(evens) >= ln else []
+        if cl and 2 * cl[0] <= sum(cl):
+            if cl == li:
+                g2 = True
+            else:
+                cr = vals[:]
+                for v in cl:
+                    cr.remove(v)
+                s0, s2 = sum(li), sum(cl)
+                u0, u2 = s0 * s0, s2 * s2
+                if u2 * (u0 + 1.57 * (sumprod(ri, ri) + ri[0] ** 2)) < \
+                        4 * u0 * (u2 + 1.57 * (sumprod(cr, cr) + cr[0] ** 2)):
+                    g2, li, ri = True, cl, cr
+    q, sl = ri[0], sum(li)
+    # Blocked left set: smallest r weights form a signed-sum
+    # template; each anchored high-block sum p either certifies
+    # p >= sum(low) (all block values nonnegative, skip abs) or
+    # falls back to map(abs, ...).
+    div = 2 if g2 else 1
+    factor = 3 - div
+    r = min(6, ln - 1)
+    low, high = li[ln - r:], li[:ln - r]
+    zsteps = [sum(low) // div]
     prev = 0
-    for w in items[1:]:
+    for w in low:
+        n = len(zsteps)
+        zsteps += zsteps
+        zsteps[n] = factor * (prev - w)
+        prev += w
+    steps = [sum(high) // div]
+    prev = 0
+    for w in high[1:]:
         n = len(steps)
         steps += steps
-        steps[n] = 2 * (w - prev)
+        steps[n] = factor * (prev - w)
         prev += w
-    return set(map(abs, accumulate(steps)))
-
-
-def folded(a, t, span):
-    # Append d = span - 2t; a signed assignment summing to zero exists
-    # iff the two halves have anchored signed sums of equal absolute
-    # value. The stored half takes the smallest weights (smaller span,
-    # stronger clipping); the probe base is the sorted anchored sums
-    # of the smallest free weights, tail subsets give block offsets.
-    # Only tail offsets that can reach the stored span are generated
-    # (truncated doubling), sorted so live blocks come first. The
-    # base is symmetric about the anchor q, so the negative arm of a
-    # block reuses the same ascending difference tuple reflected.
-    d = span - 2 * t
-    vals = sorted(a + [d], reverse=True) if d else sorted(a, reverse=True)
-    m = len(vals)
-    left_n = m // 2 - 1
-    if t * 3 <= span:
-        left_n -= 1
-        if t * 6 <= span:
-            left_n -= 1
-    if left_n < 1:
-        left_n = 1
-    left_items = vals[m - left_n:]
-    right_items = vals[:m - left_n]
-    p = left_items[0]
-    q = right_items[0]
-    span_left = sum(left_items)
-    min_left = 2 * p - span_left
-    left = left_keys(left_items)
-    free = right_items[1:]
-    k = 9 if m >= 31 else 7 if m <= 26 else 8
-    if len(free) < k:
-        k = len(free)
-    base = sorted(anchored(q, free[len(free) - k:]))
-    tail = free[:len(free) - k]
-    tail_sum = sum(tail)
-    isdisjoint = left.isdisjoint
-    dlo = -span_left - base[-1]
-    dhi = span_left - base[0]
-    lo = -((-dlo - tail_sum) // 2)
-    if lo < 0:
-        lo = 0
-    hi = (dhi + tail_sum) // 2
-    if hi > tail_sum:
-        hi = tail_sum
+    left = set()
+    blow = sum(low) // div
+    for p in map(abs, accumulate(steps)):
+        zsteps[0] = p + blow
+        if p >= blow:
+            left.update(accumulate(zsteps))
+        else:
+            left.update(map(abs, accumulate(zsteps)))
+    free = ri[1:]
+    k = min(9 if m >= 31 else 7 if m <= 26 else 8, len(free))
+    core, tail = free[len(free) - k:], free[:len(free) - k]
+    if g2 and not sum(core) & 1:
+        odd = [w for w in tail if w & 1]
+        if odd:
+            tail.remove(odd[-1])
+            core.append(odd[-1])
+    cs, ts = sum(core), sum(tail)
+    lo = max(0, (ts - sl - q - cs + 1) // 2)
+    hi = min(ts, (sl - q + cs + ts) // 2)
     if lo > hi:
         return False
-    zs = [0]
+    zs, pref = [0], 0
     for w in tail:
-        cap = hi - w
-        if cap >= 0:
+        pref += w
+        if pref <= hi:
+            zs += [z + w for z in zs]
+        elif w <= hi:
+            cap = hi - w
             zs += [z + w for z in zs if z <= cap]
     if m >= 28 and t * 3 > span:
-        # Probe set of a block depends only on |q + delta| (base is
-        # symmetric about q); ordering blocks by that center puts the
-        # densest overlap first on central instances.
-        reach = span_left + base[-1] - q
-        deltas = [c - q for c in sorted(
-            abs(q + 2 * z - tail_sum) for z in zs
-            if z >= lo and abs(q + 2 * z - tail_sum) <= reach)]
+        reach = sl + cs
+        centers = [c for z in zs
+                   if z >= lo and (c := abs(q + 2 * z - ts)) <= reach]
+        centers.sort()
+        deltas = [c - q for c in centers]
     else:
-        deltas = sorted(2 * z - tail_sum for z in zs if z >= lo)
-    if len(set(vals)) < m:
+        deltas = [2 * z - ts for z in zs if z >= lo]
+        deltas.sort()
+    if len(set(tail)) < len(tail):
         deltas = list(dict.fromkeys(deltas))
-    if min_left <= 0:
-        nbase = len(base)
-        top = base[-1]
-        diffs = tuple(y - x for x, y in pairwise(base))
-        for delta in deltas:
-            i = bisect_left(base, -delta)
-            hi2 = span_left - delta
-            j = nbase if hi2 >= top else bisect_right(base, hi2, i)
-            if i < j and not isdisjoint(
-                    accumulate(diffs[i:j - 1], initial=base[i] + delta)):
-                return True
-            if i:
-                r = nbase - i
-                hi2 = span_left + 2 * q + delta
-                j = nbase if hi2 >= top else bisect_right(base, hi2, r)
-                if r < j and not isdisjoint(
-                        accumulate(diffs[r:j - 1],
-                                   initial=base[r] - 2 * q - delta)):
-                    return True
-        return False
+    pivot = 0
+    if g2 and cs & 1:
+        pivot = next(w for w in core if w & 1)
+        weights = list(core)
+        weights.remove(pivot)
+    else:
+        weights = core if g2 else [2 * w for w in core]
+    sums = [0]
+    for w in weights:
+        sums += [s + w for s in sums]
+    radius = sl // div
+    if pivot:
+        tb = sorted(s + pivot if s & 1 else s for s in sums)
+    else:
+        sums.sort()
+        if g2:
+            p = ((cs - q + ts) // 2 + radius) & 1
+            tb = [s for s in sums if s & 1 == p]
+        else:
+            tb = sums
+    df = list(map(sub, tb, [0] + tb)) + [0]
+    disj = left.isdisjoint
+    cx = cs - q
     for delta in deltas:
-        i = bisect_left(base, -span_left - delta)
-        j = bisect_right(base, -min_left - delta)
-        if i < j and not isdisjoint(map(sub, repeat(-delta), base[i:j])):
-            return True
-        i = bisect_left(base, min_left - delta)
-        j = bisect_right(base, span_left - delta)
-        if i < j and not isdisjoint(map(add, base[i:j], repeat(delta))):
-            return True
+        x = (cx - delta) // 2 if g2 else cx - delta
+        if pivot and (x + radius) & 1:
+            x = cs - x
+        i = bisect_left(tb, x - radius)
+        mid = bisect_left(tb, x, i)
+        j = bisect_right(tb, x + radius, mid)
+        if mid < j:
+            run = df[mid:j]
+            run[0] = tb[mid] - x
+            if not disj(accumulate(run)):
+                return True
+        if i < mid:
+            run = df[mid:i:-1]
+            run[0] = x - tb[mid - 1]
+            if not disj(accumulate(run)):
+                return True
     return False
 
-
 def solve(vals, t):
-    if t == 0:
-        return True
-    a = [abs(x) for x in vals if x]
+    a = list(filter(None, map(abs, vals)))
     span = sum(a)
-    lo = (sum(vals) - span) // 2
-    t -= lo
-    if t < 0 or t > span:
-        return False
-    if t > span - t:
-        t = span - t
+    t = (span - abs(2 * t - sum(vals))) // 2
+    if t <= 0:
+        return t == 0
     while a and max(a) > t:
         if t in a:
             return True
@@ -169,8 +167,7 @@ def solve(vals, t):
         span = sum(a)
         if t > span:
             return False
-        if t > span - t:
-            t = span - t
+        t = min(t, span - t)
     if t == 0 or t in a:
         return True
     g = gcd(*a)
@@ -183,15 +180,12 @@ def solve(vals, t):
     n = len(a)
     if n >= 18:
         a = pieces(a)
-        n = len(a)
-        span = sum(a)
-        if t > span - t:
-            t = span - t
+        n, span = len(a), sum(a)
+        t = min(t, span - t)
     thr = 128 if n <= 20 else 64 if n <= 26 else 48
     if t <= thr << (n // 2) or (n > 30 and t <= 1 << 25):
         a.sort()
-        reach = 0
-        i = 0
+        reach = i = 0
         while i < n and a[i] <= reach + 1:
             reach += a[i]
             if reach >= t:
@@ -201,29 +195,22 @@ def solve(vals, t):
         mask = (1 << (t + 1)) - 1
         for w in a[i:]:
             bits |= (bits << w) & mask
-            if bits.bit_length() == t + 1:
+            if bits.bit_length() > t:
                 return True
         return False
     return folded(a, t, span)
-
 
 def main():
     indir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     outdir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     name = os.listdir(indir)[0]
-    with open(indir + "/" + name, "rb") as f:
-        nums = list(map(int, f.read().split()))
-    out = []
-    i = 1
+    nums = list(map(int, open(indir + "/" + name, "rb").read().split()))
+    out, i = [], 1
     for _ in range(nums[0]):
         n = nums[i]
-        t = nums[i + 1]
-        vals = nums[i + 2:i + 2 + n]
+        out.append("YES" if solve(nums[i + 2:i + 2 + n], nums[i + 1]) else "NO")
         i += 2 + n
-        out.append("YES" if solve(vals, t) else "NO")
-    with open(outdir + "/" + name[:-3] + ".out", "w") as f:
-        f.write("\n".join(out) + "\n")
-
+    open(outdir + "/" + name[:-3] + ".out", "w").write("\n".join(out) + "\n")
 
 if __name__ == "__main__":
     main()
